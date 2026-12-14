@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+#
+# git-release — base branch'in (develop/test/uat...) son halinden release/<sürüm> branch'i açar,
+# package.json ya da pom.xml'deki sürümü günceller, commit'ler ve onayla push'lar.
+#
+# Sürüm kuralı: en son güncellenen release/ branch'inin serisi (ör. 1.0.0) alınır,
+# o serideki en büyük numara 1 artırılır (1.0.0.671 -> 1.0.0.672).
+#
+# Kurulum : curl -fsSL https://raw.githubusercontent.com/nurullahkilic/git-release/main/install.sh | bash
+#           (ya da dosya elinizdeyse: bash git-release install)
+# Kaynak  : https://github.com/nurullahkilic/git-release
+# Kullanım: git release <base> [--ref ABC-123] [--prefix 1.0.0] [--dry-run] [--yes]
+#
+# macOS'teki varsayılan bash 3.2 ile uyumludur; git ve perl dışında bağımlılığı yoktur.
+
+set -euo pipefail
+
+TOOL_VERSION="1.0.0"
+REMOTE="${GIT_RELEASE_REMOTE:-origin}"
+REF_SCAN_DEPTH=30
+COMMIT_MESSAGE_TEMPLATE="${GIT_RELEASE_COMMIT_MESSAGE:-chore: version bump up, refs #%s}"
+INSTALL_URL="https://raw.githubusercontent.com/nurullahkilic/git-release/main/install.sh"
+
+if [ -t 1 ]; then
+    C_RED=$'\033[31m' C_GREEN=$'\033[32m' C_YELLOW=$'\033[33m' C_BOLD=$'\033[1m' C_DIM=$'\033[2m' C_RESET=$'\033[0m'
+else
+    C_RED='' C_GREEN='' C_YELLOW='' C_BOLD='' C_DIM='' C_RESET=''
+fi
+
+die() { printf '%s✖ %s%s\n' "$C_RED" "$*" "$C_RESET" >&2; exit 1; }
+warn() { printf '%s! %s%s\n' "$C_YELLOW" "$*" "$C_RESET" >&2; }
+info() { printf '%s› %s%s\n' "$C_DIM" "$*" "$C_RESET"; }
+ok() { printf '%s✔ %s%s\n' "$C_GREEN" "$*" "$C_RESET"; }
+
+usage() {
+    cat <<EOF
+git-release $TOOL_VERSION
+
+Kullanım:
+  git release <base> [seçenekler]
+
+Örnekler:
+  git release develop
+  git release uat --ref ABC-123
+  git release develop --prefix 1.0.1      # belirli bir seriden devam et
+  git release develop --dry-run           # sadece hesapla, hiçbir şey değiştirme
+
+Seçenekler:
+  --ref <JIRA>      Commit mesajındaki ref (verilmezse base'in son $REF_SCAN_DEPTH commit'inden bulunur)
+  --prefix <seri>   Sürüm serisi (verilmezse en son güncellenen release/ branch'inin serisi)
+  --dry-run         Hesaplanan değerleri gösterir, branch/commit/push yapmaz
+  -y, --yes         Onay sorularını atlar (push dahil)
+  -h, --help        Bu yardımı gösterir
+  -v, --version     Araç sürümünü gösterir
+
+Kurulum / güncelleme:
+  bash git-release install     Bu dosyayı ~/.local/bin altına kurar
+  git release update           Son sürümü GitHub'dan indirip kurar
+
+Ortam değişkenleri:
+  GIT_RELEASE_REMOTE           Kullanılacak remote (varsayılan: origin)
+  GIT_RELEASE_COMMIT_MESSAGE   Commit mesajı şablonu, %s yerine ref gelir
+                               (varsayılan: 'chore: version bump up, refs #%s')
+EOF
+}
+
+install_self() {
+    [ -f "$0" ] || die "Kurulacak dosya bulunamadı. Şunu kullanın: curl -fsSL $INSTALL_URL | bash"
+    local target_dir="${HOME}/.local/bin"
+    local target="${target_dir}/git-release"
+    local rc_file="${HOME}/.zshrc"
+
+    mkdir -p "$target_dir"
+    cp "$0" "$target"
+    chmod +x "$target"
+    ok "Kuruldu: $target"
+
+    case ":${PATH}:" in
+        *":${target_dir}:"*) ;;
+        *)
+            if ! grep -qs '# git-release PATH' "$rc_file"; then
+                printf '\n# git-release PATH\nexport PATH="$HOME/.local/bin:$PATH"\n' >>"$rc_file"
+                ok "$rc_file dosyasına PATH eklendi"
+            fi
+            warn "Yeni bir terminal açın ya da şunu çalıştırın: source $rc_file"
+            ;;
+    esac
+    printf '\nKullanım: %sgit release develop%s  (yardım: git release --help)\n' "$C_BOLD" "$C_RESET"
+}
+
+confirm() {
+    [ "$ASSUME_YES" -eq 1 ] && return 0
+    [ -r /dev/tty ] || die "Onay alınamıyor (terminal yok). --yes ile tekrar deneyin."
+    local answer
+    printf '%s%s [e/H] %s' "$C_BOLD" "$1" "$C_RESET"
+    read -r answer </dev/tty || answer=""
+    case "$answer" in
+        e | E | evet | Evet | y | Y | yes | Yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Sürüm dosyasını okur (get) ya da yeni sürümü yazar (set). Girdi stdin, çıktı stdout.
+#   version_tool node|java get
+#   version_tool node|java set <yeni-sürüm>
+version_tool() {
+    local kind="$1" mode="$2" new_version="${3:-}"
+    perl -0777 -e '
+        my ($kind, $mode, $new) = @ARGV;
+        local $/;
+        my $s = <STDIN>;
+        my ($start, $vs, $ve);
+
+        if ($kind eq "node") {
+            $s =~ m{"version"\s*:\s*"([^"]*)"} or exit 3;
+            ($vs, $ve) = ($-[1], $+[1]);
+        } else {
+            # Projenin kendi <version> etiketi: </parent> (yoksa <project>) sonrasındaki ilk <version>,
+            # ancak dependencies/build/properties gibi iç bloklar başlamadan önce olmalı.
+            if ($s =~ m{</parent\s*>}g) { $start = pos($s) }
+            elsif ($s =~ m{<project\b[^>]*>}g) { $start = pos($s) }
+            else { exit 3 }
+            my $rest = substr($s, $start);
+            my $end = length($rest);
+            if ($rest =~ m{<(?:dependencies|dependencyManagement|build|profiles|properties|modules|reporting|repositories|pluginRepositories)\b}) {
+                $end = $-[0];
+            }
+            my $head = substr($rest, 0, $end);
+            $head =~ m{<version>\s*([^<]*?)\s*</version>} or exit 3;
+            ($vs, $ve) = ($start + $-[1], $start + $+[1]);
+        }
+
+        if ($mode eq "get") { print substr($s, $vs, $ve - $vs); exit 0 }
+        substr($s, $vs, $ve - $vs) = $new;
+        print $s;
+    ' "$kind" "$mode" "$new_version"
+}
+
+# ---------------------------------------------------------------------------
+# Argümanlar
+# ---------------------------------------------------------------------------
+BASE=""
+REF=""
+PREFIX=""
+DRY_RUN=0
+ASSUME_YES=0
+
+[ $# -gt 0 ] || { usage; exit 1; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        install) install_self; exit 0 ;;
+        update) curl -fsSL "$INSTALL_URL" | bash; exit $? ;;
+        -h | --help) usage; exit 0 ;;
+        -v | --version) echo "git-release $TOOL_VERSION"; exit 0 ;;
+        --ref) [ $# -ge 2 ] || die "--ref bir değer bekliyor"; REF="$2"; shift 2 ;;
+        --ref=*) REF="${1#*=}"; shift ;;
+        --prefix) [ $# -ge 2 ] || die "--prefix bir değer bekliyor"; PREFIX="$2"; shift 2 ;;
+        --prefix=*) PREFIX="${1#*=}"; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        -y | --yes) ASSUME_YES=1; shift ;;
+        -*) die "Bilinmeyen seçenek: $1 (yardım: git release --help)" ;;
+        *)
+            [ -z "$BASE" ] || die "Yalnızca bir base branch verilebilir ('$BASE' ve '$1' verildi)"
+            BASE="$1"
+            shift
+            ;;
+    esac
+done
+
+[ -n "$BASE" ] || die "Base branch belirtilmedi. Örnek: git release develop"
+BASE="${BASE#"$REMOTE"/}"
+REF="${REF#\#}"
+if [ -n "$PREFIX" ] && ! printf '%s' "$PREFIX" | grep -qE '^[0-9]+(\.[0-9]+)*$'; then
+    die "Geçersiz --prefix: '$PREFIX' (örnek: 1.0.0)"
+fi
+if [ -n "$REF" ] && ! printf '%s' "$REF" | grep -qE '^[A-Za-z][A-Za-z0-9]+-[0-9]+$'; then
+    die "Geçersiz --ref: '$REF' (örnek: ABC-123)"
+fi
+
+# ---------------------------------------------------------------------------
+# Ön kontroller
+# ---------------------------------------------------------------------------
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "Bir git reposunun içinde değilsiniz."
+cd "$(git rev-parse --show-toplevel)" || die "Repo kök dizinine geçilemedi."
+
+if [ "$DRY_RUN" -eq 0 ] && [ -n "$(git status --porcelain)" ]; then
+    die "Çalışma alanında commit'lenmemiş değişiklikler var. Önce commit'leyin ya da 'git stash' yapın."
+fi
+git remote get-url "$REMOTE" >/dev/null 2>&1 || die "'$REMOTE' adında bir remote yok."
+
+START_BRANCH="$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)"
+
+info "$REMOTE fetch ediliyor..."
+git fetch "$REMOTE" --prune --quiet || die "git fetch başarısız oldu."
+
+BASE_REF="refs/remotes/$REMOTE/$BASE"
+git rev-parse --verify --quiet "${BASE_REF}^{commit}" >/dev/null || die "'$REMOTE/$BASE' bulunamadı."
+BASE_COMMIT="$(git log -1 --format='%h %s' "$BASE_REF")"
+
+# ---------------------------------------------------------------------------
+# Yeni sürüm
+# ---------------------------------------------------------------------------
+VERSIONS="$(git for-each-ref --sort=-committerdate --format='%(refname)' "refs/remotes/$REMOTE/release/" |
+    sed "s#^refs/remotes/$REMOTE/release/##" |
+    grep -E '^[0-9]+(\.[0-9]+)+$' || true)"
+
+LATEST_RELEASE="$(printf '%s\n' "$VERSIONS" | awk 'NR == 1')"
+
+if [ -z "$PREFIX" ]; then
+    [ -n "$LATEST_RELEASE" ] || die "$REMOTE üzerinde release/<sürüm> branch'i yok. İlk sürüm için --prefix verin (ör. --prefix 1.0.0)."
+    PREFIX="${LATEST_RELEASE%.*}"
+fi
+
+MAX_IN_SERIES="$(printf '%s\n' "$VERSIONS" | awk -v p="$PREFIX." '
+    index($0, p) == 1 {
+        n = substr($0, length(p) + 1)
+        if (n ~ /^[0-9]+$/ && (!found || n + 0 > max)) { max = n + 0; found = 1 }
+    }
+    END { if (found) print max }')"
+
+if [ -n "$MAX_IN_SERIES" ]; then
+    NEW_VERSION="$PREFIX.$((MAX_IN_SERIES + 1))"
+    SERIES_LATEST="release/$PREFIX.$MAX_IN_SERIES"
+else
+    warn "'$PREFIX' serisinde release branch'i yok, seri 1'den başlatılıyor."
+    NEW_VERSION="$PREFIX.1"
+    SERIES_LATEST="(yok)"
+fi
+NEW_BRANCH="release/$NEW_VERSION"
+
+git show-ref --verify --quiet "refs/remotes/$REMOTE/$NEW_BRANCH" && die "$REMOTE/$NEW_BRANCH zaten var."
+git show-ref --verify --quiet "refs/heads/$NEW_BRANCH" &&
+    die "'$NEW_BRANCH' local'de zaten var. Gerekmiyorsa silin: git branch -D $NEW_BRANCH"
+
+# ---------------------------------------------------------------------------
+# Proje tipi
+# ---------------------------------------------------------------------------
+HAS_PACKAGE_JSON=0
+HAS_POM=0
+git cat-file -e "$BASE_REF:package.json" 2>/dev/null && HAS_PACKAGE_JSON=1
+git cat-file -e "$BASE_REF:pom.xml" 2>/dev/null && HAS_POM=1
+
+if [ "$HAS_PACKAGE_JSON" -eq 1 ] && [ "$HAS_POM" -eq 1 ]; then
+    die "Kök dizinde hem package.json hem pom.xml var; hangisinin güncelleneceği belirsiz."
+elif [ "$HAS_PACKAGE_JSON" -eq 1 ]; then
+    KIND="node"
+    VERSION_FILE="package.json"
+elif [ "$HAS_POM" -eq 1 ]; then
+    KIND="java"
+    VERSION_FILE="pom.xml"
+else
+    die "'$REMOTE/$BASE' kök dizininde package.json ya da pom.xml bulunamadı."
+fi
+
+CURRENT_VERSION="$(git show "$BASE_REF:$VERSION_FILE" | version_tool "$KIND" get)" ||
+    die "$VERSION_FILE içinde sürüm bilgisi bulunamadı."
+
+# ---------------------------------------------------------------------------
+# JIRA ref
+# ---------------------------------------------------------------------------
+if [ -z "$REF" ]; then
+    RECENT_LOG="$(git log -n "$REF_SCAN_DEPTH" --format='%s%n%b' "$BASE_REF")"
+    # Önce '#ABC-123' biçimini ara (UTF-8, SHA-256 gibi yanlış eşleşmeleri önler), sonra düz biçimi.
+    REF="$(printf '%s\n' "$RECENT_LOG" | grep -oE '#[A-Z][A-Z0-9]+-[0-9]+' | awk 'NR == 1 { sub(/^#/, ""); print }' || true)"
+    if [ -z "$REF" ]; then
+        REF="$(printf '%s\n' "$RECENT_LOG" | grep -oE '\b[A-Z][A-Z0-9]+-[0-9]+\b' | awk 'NR == 1' || true)"
+    fi
+fi
+if [ -z "$REF" ]; then
+    [ "$DRY_RUN" -eq 0 ] && [ "$ASSUME_YES" -eq 0 ] && [ -r /dev/tty ] ||
+        die "Son $REF_SCAN_DEPTH commit'te JIRA ref'i bulunamadı. --ref ile verin."
+    printf '%sSon %s commit'"'"'te JIRA ref'"'"'i bulunamadı. Ref girin (ör. ABC-123): %s' "$C_BOLD" "$REF_SCAN_DEPTH" "$C_RESET"
+    read -r REF </dev/tty || REF=""
+    REF="${REF#\#}"
+    printf '%s' "$REF" | grep -qE '^[A-Za-z][A-Za-z0-9]+-[0-9]+$' || die "Geçersiz ref: '$REF'"
+fi
+
+# shellcheck disable=SC2059
+COMMIT_MESSAGE="$(printf "$COMMIT_MESSAGE_TEMPLATE" "$REF")"
+
+# ---------------------------------------------------------------------------
+# Özet
+# ---------------------------------------------------------------------------
+printf '\n%sRelease özeti%s\n' "$C_BOLD" "$C_RESET"
+printf '  Base            : %s/%s  (%s)\n' "$REMOTE" "$BASE" "$BASE_COMMIT"
+printf '  Son release     : %s\n' "${LATEST_RELEASE:+release/$LATEST_RELEASE}"
+printf '  Serideki son    : %s\n' "$SERIES_LATEST"
+printf '  Yeni branch     : %s%s%s\n' "$C_GREEN" "$NEW_BRANCH" "$C_RESET"
+printf '  %-15s : %s -> %s\n' "$VERSION_FILE" "$CURRENT_VERSION" "$NEW_VERSION"
+printf '  Commit mesajı   : %s\n\n' "$COMMIT_MESSAGE"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    info "--dry-run: hiçbir değişiklik yapılmadı."
+    exit 0
+fi
+
+confirm "Branch oluşturulup commit atılsın mı?" || { info "İptal edildi."; exit 0; }
+
+# ---------------------------------------------------------------------------
+# Branch + sürüm + commit
+# ---------------------------------------------------------------------------
+rollback() {
+    warn "$1"
+    git reset -q --hard HEAD >/dev/null 2>&1 || true
+    git switch -q "$START_BRANCH" >/dev/null 2>&1 || git switch -q --detach "$START_BRANCH" >/dev/null 2>&1 || true
+    git branch -q -D "$NEW_BRANCH" >/dev/null 2>&1 || true
+    die "Geri alındı; '$START_BRANCH' branch'ine dönüldü."
+}
+
+git switch -q --no-track -c "$NEW_BRANCH" "$BASE_REF" || die "'$NEW_BRANCH' oluşturulamadı."
+
+TMP_FILE="$(mktemp)"
+if ! version_tool "$KIND" set "$NEW_VERSION" <"$VERSION_FILE" >"$TMP_FILE"; then
+    rm -f "$TMP_FILE"
+    rollback "$VERSION_FILE güncellenemedi."
+fi
+cat "$TMP_FILE" >"$VERSION_FILE"
+rm -f "$TMP_FILE"
+
+WRITTEN_VERSION="$(version_tool "$KIND" get <"$VERSION_FILE" || true)"
+CHANGED_LINES="$(git diff --numstat -- "$VERSION_FILE" | awk '{ print $1 "/" $2 }')"
+if [ "$WRITTEN_VERSION" != "$NEW_VERSION" ] || [ "$CHANGED_LINES" != "1/1" ]; then
+    rollback "$VERSION_FILE beklenmedik şekilde değişti (sürüm: '$WRITTEN_VERSION', satır: '$CHANGED_LINES')."
+fi
+
+git add -- "$VERSION_FILE"
+git commit -q -m "$COMMIT_MESSAGE" || rollback "Commit başarısız oldu (git hook'larını kontrol edin)."
+ok "$NEW_BRANCH oluşturuldu ve commit'lendi: $(git log -1 --format='%h %s')"
+
+# ---------------------------------------------------------------------------
+# Push
+# ---------------------------------------------------------------------------
+if confirm "$REMOTE/$NEW_BRANCH push edilsin mi?"; then
+    if git push -u "$REMOTE" "$NEW_BRANCH"; then
+        ok "Push edildi: $REMOTE/$NEW_BRANCH"
+    else
+        warn "Push başarısız oldu. Biri aynı sürümü sizden önce almış olabilir."
+        warn "Local branch'i silip tekrar deneyin:"
+        printf '    git switch %s && git branch -D %s && git release %s\n' "$START_BRANCH" "$NEW_BRANCH" "$BASE"
+        exit 1
+    fi
+else
+    info "Push edilmedi. Hazır olduğunuzda: git push -u $REMOTE $NEW_BRANCH"
+fi
+
+info "Şu an '$NEW_BRANCH' üzerindesiniz. Önceki branch'e dönmek için: git switch $START_BRANCH"
